@@ -93,8 +93,10 @@ class ProtocolTest {
             val frame = frame()
             val record = SampleRecord(frame.id, config.server, frame.sample("(1,2)").toString(), 11_000, UploadStatus.PENDING)
             listOf("accepted", "duplicate").forEach { status ->
-                server.enqueue(MockResponse().setBody("""{"id":"${frame.id}","status":"$status"}"""))
-                api.upload(record)
+                server.enqueue(MockResponse().setBody("""{"id":"${frame.id}","status":"$status","apScores":[{"mac":"AA","score":17.14,"observationCount":1,"meanRssi":-55,"rssiStdDev":0}],"quality":{"wifiCount":1,"bleCount":0,"freshWifiCount":1,"qualityScore":20,"trainingEligible":false,"reasons":["near_duplicate"]}}"""))
+                val ack = api.upload(record)
+                assertEquals("near_duplicate", ack.quality.reasons.single())
+                assertEquals(17.14, ack.apScores.single().score, 0.001)
                 val sample = server.takeRequest()
                 assertEquals("/api/v1/samples", sample.path)
                 assertEquals(record.payload, sample.body.readUtf8())

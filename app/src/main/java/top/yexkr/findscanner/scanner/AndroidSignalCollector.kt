@@ -25,6 +25,7 @@ import kotlinx.coroutines.*
 
 interface SignalCollector {
     fun start()
+    fun start(options: CollectionOptions) { start() }
     fun stop()
     fun snapshot(config: ConnectionConfig, sessionId: String, window: SamplingWindow, nowElapsed: Long): SignalFrame
     fun deviceStatus(): String
@@ -33,7 +34,8 @@ interface SignalCollector {
 @SuppressLint("MissingPermission")
 class AndroidSignalCollector(private val context: Context, private val shizuku: (() -> PrivilegedWifiScanner)? = null) : SignalCollector {
     private val scanScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var shellScanJob: Job? = null
+    private var wifiScanJob: Job? = null
+    private var options = CollectionOptions()
     private val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
     private val bluetooth = context.getSystemService(BluetoothManager::class.java)
     private val locations = context.getSystemService(LocationManager::class.java)
@@ -43,14 +45,13 @@ class AndroidSignalCollector(private val context: Context, private val shizuku: 
     private var wifiError: String? = null
     private var bleError: String? = null
     private var gpsError: String? = null
-    private var lastWifiRequest = -30_000L
     private var pendingWifiAt: Long? = null
     private var receiverRegistered = false
     private var active = false
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            if (active) synchronized(ble) { ble[result.device.address] = result to (result.timestampNanos / 1_000_000) }
+            if (active && options.bluetoothEnabled) synchronized(ble) { ble[result.device.address] = result to (result.timestampNanos / 1_000_000) }
         }
         override fun onBatchScanResults(results: MutableList<ScanResult>) { results.forEach { onScanResult(0, it) } }
         override fun onScanFailed(errorCode: Int) { bleError = "scan_failed:$errorCode" }
@@ -71,28 +72,37 @@ class AndroidSignalCollector(private val context: Context, private val shizuku: 
     }
 
     override fun start() {
+        start(CollectionOptions())
+    }
+
+    override fun start(options: CollectionOptions) {
         stop(); active = true
+        this.options = options
         bleError = null; gpsError = null; wifiError = null
-        try {
+        if (options.wifiEnabled) try {
             ContextCompat.registerReceiver(context, wifiReceiver, IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION), ContextCompat.RECEIVER_EXPORTED)
             receiverRegistered = true
-            if (shizuku?.invoke()?.enabled == true) {
-                shellScanJob = scanScope.launch {
-                    while (isActive && active) {
-                        val bridge = shizuku.invoke()
-                        if (!bridge.enabled) { wifiError = "shizuku_unavailable"; break }
-                        val error = bridge.startScan()
-                        if (!active) break
-                        if (error.isEmpty()) {
-                            if (pendingWifiAt == null) pendingWifiAt = SystemClock.elapsedRealtime()
-                            wifiError = null
-                        } else wifiError = error
-                        delay(5_000)
-                    }
+            val privileged = shizuku?.invoke()?.enabled == true
+            wifiScanJob = scanScope.launch {
+                while (isActive && active) {
+                    try {
+                        if (privileged) {
+                            val bridge = shizuku.invoke()
+                            if (!bridge.enabled) { wifiError = "shizuku_unavailable"; break }
+                            val error = bridge.startScan()
+                            if (!active) break
+                            if (error.isEmpty()) {
+                                if (pendingWifiAt == null) pendingWifiAt = SystemClock.elapsedRealtime()
+                                wifiError = null
+                            } else wifiError = error
+                        } else requestWifi(SystemClock.elapsedRealtime())
+                    } catch (cancel: CancellationException) { throw cancel }
+                    catch (e: Exception) { wifiError = e.javaClass.simpleName }
+                    delay(options.intervalMs)
                 }
-            } else requestWifi(SystemClock.elapsedRealtime())
+            }
         } catch (e: Exception) { wifiError = e.javaClass.simpleName }
-        try {
+        if (options.bluetoothEnabled) try {
             if (blePermission() && bluetooth?.adapter?.isEnabled == true) {
                 scanner = bluetooth.adapter.bluetoothLeScanner
                 scanner?.startScan(null, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), scanCallback)
@@ -110,7 +120,7 @@ class AndroidSignalCollector(private val context: Context, private val shizuku: 
     }
     override fun stop() {
         active = false
-        shellScanJob?.cancel(); shellScanJob = null
+        wifiScanJob?.cancel(); wifiScanJob = null
         runCatching { scanner?.stopScan(scanCallback) }; scanner = null
         runCatching { locations?.removeUpdates(locationListener) }
         if (receiverRegistered) runCatching { context.unregisterReceiver(wifiReceiver) }
@@ -128,10 +138,10 @@ class AndroidSignalCollector(private val context: Context, private val shizuku: 
     }.getOrDefault(false)
     @Suppress("DEPRECATION")
     private fun requestWifi(now: Long) {
-        if (shellScanJob != null) return
-        if (now - lastWifiRequest < 30_000 || !context.hasPermission(Manifest.permission.ACCESS_FINE_LOCATION) || !locationEnabled() || wifi?.isWifiEnabled != true) return
-        lastWifiRequest = now
-        if (wifi.startScan()) pendingWifiAt = now else wifiError = "scan_throttled_or_failed"
+        if (!context.hasPermission(Manifest.permission.ACCESS_FINE_LOCATION) || !locationEnabled() || wifi?.isWifiEnabled != true) return
+        if (wifi.startScan()) {
+            if (pendingWifiAt == null) pendingWifiAt = now
+        } else wifiError = "scan_throttled_or_failed"
     }
 
     @Suppress("DEPRECATION")
@@ -142,6 +152,7 @@ class AndroidSignalCollector(private val context: Context, private val shizuku: 
         var gps: GpsFix? = null
         val wifiStatus = try {
             when {
+                !options.wifiEnabled -> SensorStatus("disabled", "collection_disabled")
                 !context.hasPermission(Manifest.permission.ACCESS_FINE_LOCATION) -> SensorStatus("permission_denied", "precise_location_required")
                 wifi == null -> SensorStatus("unavailable", "hardware_missing")
                 !wifi.isWifiEnabled -> SensorStatus("disabled", "wifi_off")
@@ -154,15 +165,14 @@ class AndroidSignalCollector(private val context: Context, private val shizuku: 
                         RadioSignal(result.BSSID, result.level, endedAt - age, age, observedElapsed in window.startedElapsed..nowElapsed,
                             result.SSID?.takeIf { it.isNotBlank() }, result.frequency)
                     }.distinctBy { it.mac }.sortedByDescending { it.rssi }
-                    val status = SensorStatus(if (wifiSignals.isEmpty()) "empty" else if (wifiSignals.any { it.fresh }) "ok" else "cached", wifiError)
-                    requestWifi(nowElapsed)
-                    status
+                    SensorStatus(if (wifiSignals.isEmpty()) "empty" else if (wifiSignals.any { it.fresh }) "ok" else "cached", wifiError)
                 }
             }
         } catch (e: SecurityException) { SensorStatus("permission_denied", e.javaClass.simpleName) }
         catch (e: Exception) { SensorStatus("error", e.javaClass.simpleName) }
         val bleStatus = try {
             when {
+                !options.bluetoothEnabled -> SensorStatus("disabled", "collection_disabled")
                 !blePermission() -> SensorStatus("permission_denied", "scan_permission_required")
                 bluetooth?.adapter == null -> SensorStatus("unavailable", "hardware_missing")
                 bluetooth.adapter.isEnabled != true -> SensorStatus("disabled", "bluetooth_off")

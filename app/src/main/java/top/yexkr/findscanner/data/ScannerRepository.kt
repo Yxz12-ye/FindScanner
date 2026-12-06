@@ -43,8 +43,8 @@ class ScannerRepository(private val store: RecordStore, private val gateway: Sca
         for (record in records) {
             if (!currentAllowed()) break
             val updated = try {
-                gateway.upload(record)
-                record.copy(status = UploadStatus.UPLOADED, attempts = record.attempts + 1, error = null, nextRetryAt = 0)
+                val ack = gateway.upload(record)
+                record.copy(status = UploadStatus.UPLOADED, attempts = record.attempts + 1, error = null, nextRetryAt = 0, acknowledgement = ack)
             } catch (cancel: CancellationException) { throw cancel }
             catch (error: Exception) {
                 record.copy(status = if (error.retryable()) UploadStatus.FAILED else UploadStatus.REJECTED,

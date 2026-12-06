@@ -1,6 +1,6 @@
 # FindScanner API v1
 
-本文件与 `openapi.yaml` 是本次 Android 逻辑接入的服务端对接契约。客户端已实现调用；服务端、训练及定位算法由后端实现。更新日期：2026-10-30。
+本文件与 `openapi.yaml` 是服务端对接契约。更新日期：2026-11-09。
 
 ## 1. 通用约定
 
@@ -111,16 +111,47 @@
 首次持久化成功后返回 HTTP 201（也接受 200）：
 
 ```json
-{"id":"3a49a554-4475-4ae7-856d-5042de204bcf","status":"accepted"}
+{"id":"3a49a554-4475-4ae7-856d-5042de204bcf","status":"accepted","apScores":[{"mac":"AA:BB:CC:DD:EE:01","score":17.14,"observationCount":1,"meanRssi":-55,"rssiStdDev":0}],"quality":{"wifiCount":1,"bleCount":0,"freshWifiCount":1,"qualityScore":20,"trainingEligible":true,"reasons":[]}}
 ```
+
+`apScores` 对本次请求中的 Wi-Fi MAC 返回质量分（0-100），统计范围为**所有 region 中相同 `locationLabel` 和 MAC**，不按 region 隔离；同点不同 MAC、不同点相同 MAC 均分别统计。仅 RSSI 不低于 -85 dBm 的观测参与统计，新鲜观测用于计算平均 RSSI 和标准差，缓存观测会降低新鲜度因子。分数由信号强度、跨窗口稳定性、新鲜度及最多 5 次观测的置信度共同决定；少于 5 次、弱信号或波动大的 AP 不会获得高分。BLE 不参与 AP 评分。重试同一请求返回相同统计，但不会重复计数。字段包括 `mac`、`score`、`observationCount`、`meanRssi`、`rssiStdDev`；没有可用观测时后两者为 null，数组为空表示本次没有 Wi-Fi 信号。
 
 相同请求重试返回 HTTP 200，`status` 为 `duplicate`，必须返回同一个 `id`。后端以区域和 id 建立唯一约束，原子写入后才确认；同 id 同内容不得再次入库。相同 id 的不同内容返回 HTTP 409 `IDEMPOTENCY_CONFLICT`，禁止覆盖原样本。客户端把错误确认 ID、未知确认状态或异常 JSON 视为未确认。
 
 客户端先落库，再上传。每条记录绑定原始基地址及完整不可变 JSON，切换配置不会改写历史目标、区域、设备或标签。重试发送相同 id 和 JSON 内容，响应丢失后重试也能安全去重；不使用另外的 Idempotency-Key 头。
 
+### 采集质量与训练筛选
+
+`accepted` 只表示原始记录已持久化。响应包含必填 `quality` 对象，重试返回该记录当前保存的质量判断；质量配置变化并重启后，此判断会重新计算。`apScores` 返回当前累计评分，后续新记录可能改变评分。
+
+| 字段 | 含义 |
+| --- | --- |
+| wifiCount / bleCount | 通过全部过滤规则的 Wi-Fi / BLE 信号数 |
+| freshWifiCount | 有效 Wi-Fi 中 fresh=true 的数量 |
+| qualityScore | 0–100；`100 × min(1, (freshWifiCount + 0.5 × 缓存Wi-Fi数量 + 0.25 × bleCount) / 5)`，用于样本优选，不是 AP 稳定性分数 |
+| trainingEligible | 是否进入可训练样本池；点位样本不足或超过模型选样上限时，仍可能不进入本次模型 |
+| reasons | 排除原因数组：invalid_window、no_valid_signals、near_duplicate |
+
+默认过滤规则同时应用于质量评估、AP 评分与推理特征：
+
+- `FINDSCANNER_BLE_ENABLED` 默认 false：原始 BLE 仍入库，但有效 bleCount 为 0，不参与质量分、训练资格、近似重复或推理。设置 true/1/yes/on 后重启启用，其他值关闭；开关是服务端配置，不增加请求字段。开启后 BLE 推理权重仍由 FINDSCANNER_BLE_WEIGHT 控制。启动时检测质量策略配置，变化后原子重评估已有样本，使 connect 和训练池遵循当前策略；配置不变时跳过。
+
+- RSSI 必须位于 [-100, 0] dBm，另按 `FINDSCANNER_RSSI_FLOOR`（默认 -85）过滤过弱信号；异常值保留在原始记录中，不成为特征。
+- 窗口必须满足 `0 < windowEndedAt - windowStartedAt <= 60000` 毫秒；非正窗口由请求校验返回 422，超长窗口保存为无效。
+- `ageMs` 和 `windowEndedAt - observedAt` 均须位于 [0, 30000] 毫秒；未来观测无效。fresh=true 时 observedAt 还必须落在窗口内。按采样窗口判断，不按上传时间判断，允许离线补传。
+- Wi-Fi 仅使用传感器状态 ok/cached；BLE 仅使用 ok，且要求 fresh=true、观测在窗口内。其他传感器状态的数据不作为有效信号。GPS 暂不作为训练特征，GPS 单独存在仍不能形成可训练样本。
+- 无有效 Wi-Fi/BLE 的记录保留但不参与训练及 AP 评分。部分信号异常时，只忽略异常部分。
+- 同 region、设备、位置的合格样本，在采样结束时间相差不超过 30 秒、Wi-Fi/BLE 地址集合 Jaccard 重叠率 >=90%、全部共享地址 RSSI 差 <=2 dB 时，后续入库记录标记 near_duplicate，不参与训练及 AP 评分。此判断与写入在同一事务内完成，支持乱序补传。原始记录仍保留，HTTP 201/status=accepted；仅同 region+id 重试才返回 duplicate。
+- 每个 region 内的点位至少需要 `FINDSCANNER_MIN_SAMPLES_PER_LABEL` 条合格且未被去重的样本（默认 1，可提高到 10–30）。模型最多选取 `FINDSCANNER_MAX_SAMPLES_PER_LABEL` 条（默认 300），按 qualityScore 降序、采样结束时间降序、ID 升序选择；上限只限制模型选样数，不删除原始记录。connect 的 inferenceReady 使用同一资格及数量规则。
+- AP 评分仍仅绑定 locationLabel+MAC、跨 region 汇总；同设备、MAC、observedAt 的观测只计一次，缓存和重复上传不会堆高稳定性置信度。
+
+时间阈值与重复判定可分别通过 `FINDSCANNER_MAX_WINDOW_MS`、`FINDSCANNER_MAX_SIGNAL_AGE_MS`、`FINDSCANNER_DEDUP_WINDOW_MS`、`FINDSCANNER_DEDUP_RSSI_DELTA` 配置。数据库新增 quality_json、training_eligible 字段；本版本不迁移旧库，部署时需使用新数据库文件。
+
 ## 6. 连续推理
 
 `POST /api/v1/inferences`，请求仅为 SignalFrame，**禁止 `locationLabel`**。后端不得把请求作为训练样本入库；它不是 `/samples` 的别名。
+
+Wi-Fi 推理已接入 AP 质量分。对每个候选点，使用 locationLabel+MAC 对应的当前评分（跨 region 汇总，与 `/samples` 返回的 apScores 同源），共享 AP 权重为 `w = 0.1 + 0.9 × score / 100`，Wi-Fi 相似度为 `Σ(w × max(0, 1 - |RSSI差 - offset| / 10)) / Σw`。高分 AP 对匹配和设备 RSSI 偏移估计影响更大；缺失或零分保留 0.1 权重。共享信号数量和重叠率门槛不变，不会因某个 AP 高分而绕过门槛。共享信号至少 4 个时，Wi-Fi 偏移使用加权中位数并限幅 ±20 dB。BLE 不使用 Wi-Fi AP 评分，仍受默认关闭的服务端开关控制。请求与响应字段无变化；分数用于相对权重，不保证概率经过置信度校准。
 
 每 10 秒收集一个窗口，单次最多一个推理请求，繁忙期间的新窗口不排队，不离线重放。Wi-Fi、BLE 为空且 GPS 为 null 时，客户端直接显示“没有可用信号”，不发请求。
 

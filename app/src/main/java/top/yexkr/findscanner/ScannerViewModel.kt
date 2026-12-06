@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.*
 import top.yexkr.findscanner.data.*
 import top.yexkr.findscanner.scanner.AndroidSignalCollector
 import top.yexkr.findscanner.scanner.SignalCollector
+import top.yexkr.findscanner.scanner.CollectionOptions
 import top.yexkr.findscanner.scanner.ShizukuWifiScanner
 import top.yexkr.findscanner.scanner.PrivilegedWifiScanner
 import java.util.UUID
@@ -23,6 +24,7 @@ data class ScannerState(
     val draft: ConnectionConfig = ConnectionConfig(), val config: ConnectionConfig? = null,
     val location: String = "", val sessionId: String = "", val sessionLabel: String = "",
     val running: Boolean = false, val inferring: Boolean = false,
+    val collectionOptions: CollectionOptions = CollectionOptions(),
     val progress: Float = 0f, val connecting: Boolean = false, val ready: Boolean = false,
     val inferenceReady: Boolean = false, val selectedId: String? = null, val detailFromHistory: Boolean = false,
     val historyReturnPage: Page = Page.Connection, val inferenceFromHistory: Boolean = false,
@@ -35,14 +37,15 @@ class ScannerViewModel @JvmOverloads constructor(
     private val repository: ScannerRepository = (application as ScannerApplication).repository,
     private val configStore: ConnectionSettings = (application as ScannerApplication).configStore,
     collector: SignalCollector? = null,
-    private val windowDurationMs: Long = 10_000,
+    private val windowDurationMs: Long? = null,
     private val privilegedScannerFactory: () -> PrivilegedWifiScanner = { ShizukuWifiScanner(application) }
 ) : AndroidViewModel(application) {
     private val shizukuLazy = lazy { privilegedScannerFactory().also { scanner ->
         scanner.onUnavailable = {
-            pause()
+            val wifiInUse = state.value.inferring || state.value.running && state.value.collectionOptions.wifiEnabled
+            if (wifiInUse) pause()
             _state.update { it.copy(shizukuReady = false) }
-            notifyUser("Shizuku 已断开或授权失效，采样已暂停，请返回欢迎页重新授权")
+            notifyUser(if (wifiInUse) "Shizuku 已断开或授权失效，采样已暂停，请返回欢迎页重新授权" else "Shizuku 已断开或授权失效")
         }
     } }
     private val shizuku by shizukuLazy
@@ -123,6 +126,28 @@ class ScannerViewModel @JvmOverloads constructor(
     fun editRegion(value: String) { _state.update { it.copy(draft = it.draft.copy(region = value), error = null) } }
     fun editDevice(value: String) { _state.update { it.copy(draft = it.draft.copy(deviceId = value), error = null) } }
     fun location(value: String) { _state.update { it.copy(location = value) } }
+    fun samplingInterval(seconds: Int) {
+        if (seconds !in 5..60 || seconds % 5 != 0) return
+        updateCollectionOptions(state.value.collectionOptions.copy(intervalSeconds = seconds))
+    }
+    fun collectWifi(enabled: Boolean) {
+        val options = state.value.collectionOptions
+        if (!enabled && !options.bluetoothEnabled) { notifyUser("请至少选择 Wi-Fi 或蓝牙中的一项"); return }
+        updateCollectionOptions(options.copy(wifiEnabled = enabled))
+    }
+    fun collectBluetooth(enabled: Boolean) {
+        val options = state.value.collectionOptions
+        if (!enabled && !options.wifiEnabled) { notifyUser("请至少选择 Wi-Fi 或蓝牙中的一项"); return }
+        updateCollectionOptions(options.copy(bluetoothEnabled = enabled))
+    }
+    private fun updateCollectionOptions(options: CollectionOptions) {
+        if (options == state.value.collectionOptions) return
+        val inference = state.value.inferring
+        val resume = state.value.running || inference
+        if (resume) pause()
+        _state.update { it.copy(collectionOptions = options) }
+        if (resume) start(inference)
+    }
     fun tab(inference: Boolean) { _state.update { it.copy(inferenceTab = inference) } }
     fun navigate(page: Page) {
         if (page != Page.Connection) connectJob?.cancel()
@@ -175,7 +200,7 @@ class ScannerViewModel @JvmOverloads constructor(
     private fun start(inference: Boolean) {
         val config = state.value.config ?: return
         if (!foreground || samplingJob?.isActive == true) return
-        if (state.value.shizukuEnabled && (!state.value.shizukuReady || !shizuku.ready())) {
+        if ((inference || state.value.collectionOptions.wifiEnabled) && state.value.shizukuEnabled && (!state.value.shizukuReady || !shizuku.ready())) {
             showError("Shizuku 不可用，请返回欢迎页重新授权")
             return
         }
@@ -184,11 +209,14 @@ class ScannerViewModel @JvmOverloads constructor(
         val sessionId = state.value.sessionId.ifBlank { UUID.randomUUID().toString() }
         val label = state.value.sessionLabel
         val token = ++generation
-        collector.start()
+        val options = if (inference) state.value.collectionOptions.copy(wifiEnabled = true, bluetoothEnabled = true)
+            else state.value.collectionOptions
+        val durationMs = windowDurationMs ?: options.intervalMs
+        collector.start(options)
         _state.update { it.copy(running = !inference, inferring = inference, progress = 0f,
             sessionId = sessionId, inferenceMessage = if (inference) "等待首轮采样" else it.inferenceMessage) }
         samplingJob = viewModelScope.launch {
-            var window = SamplingWindow(SystemClock.elapsedRealtime(), System.currentTimeMillis(), windowDurationMs)
+            var window = SamplingWindow(SystemClock.elapsedRealtime(), System.currentTimeMillis(), durationMs)
             try {
                 while (isActive) {
                     val now = SystemClock.elapsedRealtime()
@@ -199,8 +227,8 @@ class ScannerViewModel @JvmOverloads constructor(
                         if (inference) submitInference(config, frame, token) else writes.send { repository.save(config, frame, label) }
                         // Anchor ordinary windows to the monotonic schedule; never manufacture missed rounds.
                         val next = window.startedElapsed + window.durationMs
-                        window = if (now - next < window.durationMs) SamplingWindow(next, window.startedAt + window.durationMs, windowDurationMs)
-                            else SamplingWindow(now, window.endedAt(now), windowDurationMs)
+                        window = if (now - next < window.durationMs) SamplingWindow(next, window.startedAt + window.durationMs, durationMs)
+                            else SamplingWindow(now, window.endedAt(now), durationMs)
                     }
                     _state.update { it.copy(progress = window.progress(now)) }
                     delay(100)

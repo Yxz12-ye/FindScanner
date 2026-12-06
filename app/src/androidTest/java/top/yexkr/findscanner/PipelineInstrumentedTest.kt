@@ -13,6 +13,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import top.yexkr.findscanner.data.*
 import top.yexkr.findscanner.scanner.SignalCollector
+import top.yexkr.findscanner.scanner.CollectionOptions
+import top.yexkr.findscanner.scanner.AndroidSignalCollector
 import top.yexkr.findscanner.scanner.PrivilegedWifiScanner
 import java.util.UUID
 
@@ -33,7 +35,9 @@ class PipelineInstrumentedTest {
     private inner class Collector : SignalCollector {
         var active = false
         var starts = 0
+        var options: CollectionOptions? = null
         override fun start() { active = true; starts++ }
+        override fun start(options: CollectionOptions) { this.options = options; start() }
         override fun stop() { active = false }
         override fun deviceStatus() = "test hardware"
         override fun snapshot(config: ConnectionConfig, sessionId: String, window: SamplingWindow, nowElapsed: Long) = testFrame(config, sessionId, window, nowElapsed)
@@ -42,7 +46,7 @@ class PipelineInstrumentedTest {
         var connects = 0; var uploads = 0; var inferences = 0
         var heldResponse: CompletableDeferred<Unit>? = null
         override suspend fun connect(config: ConnectionConfig): ConnectResponse { connects++; return ConnectResponse(1, true) }
-        override suspend fun upload(record: SampleRecord) { uploads++ }
+        override suspend fun upload(record: SampleRecord): SampleAck { uploads++; return SampleAck(record.id, "accepted", emptyList(), SampleQuality(1, 0, 1, 20.0, true, emptyList())) }
         override suspend fun infer(config: ConnectionConfig, frame: SignalFrame): InferenceResponse {
             inferences++
             // Emulates a callback/network implementation that completes even after cancellation.
@@ -116,6 +120,96 @@ class PipelineInstrumentedTest {
             model.editServer(server); model.editRegion("测试区域"); model.editDevice("test-device"); model.connect()
         }
         withTimeout(5_000) { model.state.first { it.page == Page.Home } }
+    }
+
+    @Test fun collectionOptionsReachScannerAndRequireAtLeastOneRadio(): Unit = runBlocking {
+        val name = "test-${UUID.randomUUID()}.db"
+        val db = database(name)
+        val collector = Collector()
+        val modelStore = ViewModelStore()
+        val model = withContext(Dispatchers.Main) {
+            ScannerViewModel(app, ScannerRepository(RoomRecordStore(db), Gateway()), Settings(), collector, 500)
+                .also { modelStore.put("test", it) }
+        }
+        try {
+            connect(model, "debug")
+            withContext(Dispatchers.Main) {
+                model.samplingInterval(60)
+                model.samplingInterval(7)
+                model.collectBluetooth(false)
+                model.location("测试点")
+                model.prepareCollection()
+                model.toggleCollection()
+                assertEquals(CollectionOptions(60, true, false), collector.options)
+                val starts = collector.starts
+                model.collectWifi(false)
+                assertEquals(CollectionOptions(60, true, false), model.state.value.collectionOptions)
+                assertEquals(starts, collector.starts)
+                assertTrue(model.state.value.running)
+                model.collectBluetooth(true)
+                model.collectWifi(false)
+                assertEquals(CollectionOptions(60, false, true), collector.options)
+                assertEquals(starts + 2, collector.starts)
+                model.collectBluetooth(false)
+                assertEquals(CollectionOptions(60, false, true), model.state.value.collectionOptions)
+                model.samplingInterval(5)
+                assertEquals(CollectionOptions(5, false, true), collector.options)
+                model.setForeground(false)
+                assertFalse(collector.active)
+                assertEquals(CollectionOptions(5, false, true), model.state.value.collectionOptions)
+            }
+        } finally {
+            withContext(Dispatchers.Main) { modelStore.clear() }
+            db.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test fun bluetoothOnlyCollectionOmitsWifiAndDoesNotAccessShizuku() {
+        val collector = AndroidSignalCollector(context) { error("蓝牙采集不应访问 Shizuku") }
+        try {
+            collector.start(CollectionOptions(wifiEnabled = false))
+            val now = android.os.SystemClock.elapsedRealtime()
+            val frame = collector.snapshot(ConnectionConfig("debug", "测试", "device"), "test", SamplingWindow(now, 1_000), now)
+            assertTrue(frame.wifi.isEmpty())
+            assertEquals(SensorStatus("disabled", "collection_disabled"), frame.sensors.wifi)
+        } finally { collector.stop() }
+    }
+
+    @Test fun samplingWindowsUseTheSameIntervalAsWifiScanning(): Unit = runBlocking {
+        val name = "test-${UUID.randomUUID()}.db"
+        val db = database(name)
+        val collector = Collector()
+        val repository = ScannerRepository(RoomRecordStore(db), Gateway())
+        val modelStore = ViewModelStore()
+        val model = withContext(Dispatchers.Main) {
+            ScannerViewModel(app, repository, Settings(), collector).also { modelStore.put("test", it) }
+        }
+        try {
+            connect(model, "debug")
+            withContext(Dispatchers.Main) {
+                model.samplingInterval(5)
+                model.location("测试点")
+                model.prepareCollection()
+                model.toggleCollection()
+            }
+            val first = withTimeout(8_000) { repository.samples.first { it.isNotEmpty() } }.single().frame
+            assertEquals(5_000L, first.windowEndedAt - first.windowStartedAt)
+            assertEquals(5, collector.options?.intervalSeconds)
+            withContext(Dispatchers.Main) {
+                model.pause()
+                model.collectWifi(false)
+                model.samplingInterval(10)
+                model.toggleCollection()
+            }
+            val second = withTimeout(13_000) { repository.samples.first { it.size >= 2 } }.first().frame
+            assertEquals(10_000L, second.windowEndedAt - second.windowStartedAt)
+            assertEquals(CollectionOptions(10, false, true), collector.options)
+        } finally {
+            withContext(Dispatchers.Main) { modelStore.clear() }
+            db.close()
+            context.deleteDatabase(name)
+        }
     }
 
     @Test fun roomSurvivesCloseAndReopenWithoutChangingPayloadOrDestination(): Unit = runBlocking {

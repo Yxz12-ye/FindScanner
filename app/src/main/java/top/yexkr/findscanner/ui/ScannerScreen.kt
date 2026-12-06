@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -26,6 +27,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -44,6 +48,7 @@ import top.yexkr.findscanner.scanner.*
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private fun time(timestamp: Long): String = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date(timestamp))
 
@@ -122,7 +127,7 @@ fun ScannerApp(model: ScannerViewModel) {
     if (confirmThrottle && page == Page.Permissions) AlertDialog(
         onDismissRequest = { confirmThrottle = false },
         title = { Text("未启用 Shizuku：Wi-Fi 扫描可能受限") },
-        text = { Text("Android 为降低耗电和无线干扰，会限制普通应用的 Wi-Fi 扫描频率：前台通常每两分钟最多 4 次，后台限制更严格。部分厂商系统即使关闭开发者选项中的扫描节流，仍可能限制扫描。\n\n本应用每 10 秒生成一轮采样，受限时可能读到旧的 Wi-Fi 列表，导致部分轮次没有新的 Wi-Fi 指纹，影响采集密度和移动时的定位更新、准确性。\n\n可返回启用 Shizuku，通过 shell 请求扫描；实际效果仍取决于手机系统。也可以接受限制，继续普通扫描。") },
+        text = { Text("Android 为降低耗电和无线干扰，会限制普通应用的 Wi-Fi 扫描频率：前台通常每两分钟最多 4 次，后台限制更严格。部分厂商系统即使关闭开发者选项中的扫描节流，仍可能限制扫描。\n\n本应用按设置的采样间隔生成记录，受限时可能读到旧的 Wi-Fi 列表，导致部分轮次没有新的 Wi-Fi 指纹，影响采集密度和移动时的定位更新、准确性。\n\n可返回启用 Shizuku，通过 shell 请求扫描；实际效果仍取决于手机系统。也可以接受限制，继续普通扫描。") },
         confirmButton = { TextButton(onClick = { confirmThrottle = false; proceedWelcome(partialPermissions) }) { Text("了解并继续") } },
         dismissButton = { TextButton(onClick = { confirmThrottle = false }) { Text("返回设置") } })
     Scaffold(modifier = Modifier.imePadding(), topBar = {
@@ -210,7 +215,7 @@ fun ScannerApp(model: ScannerViewModel) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                         Text("Shizuku 增强扫描", style = MaterialTheme.typography.titleMedium)
-                                        Text(if (state.shizukuBusy) "正在请求授权并验证 shell 扫描…" else if (state.shizukuReady) "已就绪 · 每 5 秒通过 shell 请求扫描" else if (state.shizukuEnabled) "未就绪 · 请启动 Shizuku，点击继续重试" else "通过 shell 请求 Wi-Fi 扫描，减少系统节流影响", style = MaterialTheme.typography.bodySmall)
+                                        Text(if (state.shizukuBusy) "正在请求授权并验证 shell 扫描…" else if (state.shizukuReady) "已就绪 · 可通过 shell 请求扫描" else if (state.shizukuEnabled) "未就绪 · 请启动 Shizuku，点击继续重试" else "通过 shell 请求 Wi-Fi 扫描，减少系统节流影响", style = MaterialTheme.typography.bodySmall)
                                     }
                                     Switch(checked = state.shizukuEnabled, onCheckedChange = model::useShizuku, enabled = !state.shizukuBusy)
                                 }
@@ -261,8 +266,7 @@ fun ScannerApp(model: ScannerViewModel) {
                                 }
                                 Panel {
                                     SectionTitle("采集设置")
-                                    KeyValue("信号类型", "Wi-Fi + BLE + GPS")
-                                    HorizontalDivider(); KeyValue("采集间隔", "10 秒 / 轮")
+                                    CollectionControls(state.collectionOptions, model::samplingInterval, model::collectWifi, model::collectBluetooth)
                                     HorizontalDivider(); KeyValue("上传目标", if (debug) "仅本地（debug）" else config.server, mono = true)
                                 }
                                 HistoryRow("本地采集历史 · ${allRecords.size} 轮", allRecords.firstOrNull()?.let { "${it.locationLabel} · ${time(it.createdAt)}" } ?: "暂无记录") { model.navigate(Page.SampleHistory) }
@@ -270,12 +274,12 @@ fun ScannerApp(model: ScannerViewModel) {
                             } else {
                                 Panel(tinted = true) {
                                     BadgeLabel(if (debug) "调试模式 · 推理不可用" else if (state.inferenceReady) "本区域模型已就绪" else "本区域暂无模型")
-                                    Heading("推断你当前的位置", "基于本区域的 Wi-Fi 与 BLE 信号指纹，匹配最可能的位置。")
+                                Heading("推断你当前的位置", "基于本区域的信号指纹，匹配最可能的位置。")
                                 }
                                 Panel {
                                     SectionTitle("推理准备")
                                     KeyValue("区域", config.region); HorizontalDivider()
-                                    KeyValue("采样周期", "10 秒"); HorizontalDivider()
+                                    KeyValue("采样周期", "${state.collectionOptions.intervalSeconds} 秒"); HorizontalDivider()
                                     KeyValue("推理方式", if (debug) "不可用" else "服务器推理")
                                 }
                                 HistoryRow("本地推理历史 · ${inferenceHistory.size} 轮", inferenceHistory.firstOrNull()?.let { "${it.message} · ${time(it.frame.windowEndedAt)}" } ?: "暂无记录") { model.navigate(Page.InferenceHistory) }
@@ -285,8 +289,13 @@ fun ScannerApp(model: ScannerViewModel) {
                         Page.Collection -> {
                             Panel(tinted = true) {
                                 SectionTitle(if (state.running) "正在采集信号" else "准备就绪", if (state.running) "第 ${records.size + 1} 轮" else "已暂停")
-                                Text(if (state.running) "正在汇总本轮 Wi-Fi、BLE 与 GPS" else "点击底部「开始采集」，每 10 秒生成一轮记录。", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                SamplingProgress(state.progress, state.running)
+                                val sources = buildList {
+                                    if (state.collectionOptions.wifiEnabled) add("Wi-Fi")
+                                    if (state.collectionOptions.bluetoothEnabled) add("BLE")
+                                    add("GPS")
+                                }.joinToString("、")
+                                Text(if (state.running) "正在汇总本轮 $sources" else "点击底部「开始采集」，每 ${state.collectionOptions.intervalSeconds} 秒生成一轮记录。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                SamplingProgress(state.progress, state.running, state.collectionOptions.intervalSeconds)
                             }
                             SectionTitle("采集记录", "${records.size} 轮${if (debug) " · 仅本地" else ""}")
                             SampleList(records, Modifier.weight(1f)) { model.detail(it.id) }
@@ -314,8 +323,8 @@ fun ScannerApp(model: ScannerViewModel) {
                                     }
                                 }
                                 HorizontalDivider()
-                                Text(if (state.inferring) "● 持续推理中 · 每 10 秒采样" else "推理已中止 · 由用户手动继续", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                                SamplingProgress(state.progress, state.inferring)
+                                Text(if (state.inferring) "● 持续推理中 · 每 ${state.collectionOptions.intervalSeconds} 秒采样" else "推理已中止 · 由用户手动继续", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                                SamplingProgress(state.progress, state.inferring, state.collectionOptions.intervalSeconds)
                             }
                             StatsRow(listOf((history?.frame?.signalCount?.toString() ?: "—") to "采样信号", (history?.frame?.windowEndedAt?.let(::time) ?: "—") to "采样时间", "服务器" to "结果来源"))
                             SectionTitle("位置概率", "${candidates.size} 个候选")
@@ -357,16 +366,43 @@ fun ScannerApp(model: ScannerViewModel) {
 }
 
 @Composable
-internal fun SamplingProgress(progress: Float, active: Boolean) {
+private fun CollectionControls(
+    options: CollectionOptions,
+    onIntervalChange: (Int) -> Unit,
+    onWifiChange: (Boolean) -> Unit,
+    onBluetoothChange: (Boolean) -> Unit
+) {
+    var interval by remember(options.intervalSeconds) { mutableFloatStateOf(options.intervalSeconds.toFloat()) }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(Modifier.weight(1f).heightIn(min = 48.dp).toggleable(options.wifiEnabled, role = Role.Checkbox, onValueChange = onWifiChange),
+            verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = options.wifiEnabled, onCheckedChange = null)
+            Text("采集 Wi-Fi", Modifier.padding(start = 8.dp))
+        }
+        Row(Modifier.weight(1f).heightIn(min = 48.dp).toggleable(options.bluetoothEnabled, role = Role.Checkbox, onValueChange = onBluetoothChange),
+            verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = options.bluetoothEnabled, onCheckedChange = null)
+            Text("采集蓝牙", Modifier.padding(start = 8.dp))
+        }
+    }
+    KeyValue("采样间隔", "${(interval / 5).roundToInt() * 5} 秒")
+    Slider(value = interval, onValueChange = { interval = it },
+        onValueChangeFinished = { onIntervalChange((interval / 5).roundToInt() * 5) },
+        valueRange = 5f..60f, steps = 10,
+        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "采样间隔，5 至 60 秒，步长 5 秒" })
+}
+
+@Composable
+internal fun SamplingProgress(progress: Float, active: Boolean, intervalSeconds: Int) {
     val displayedProgress = if (active) progress.coerceIn(0f, 1f) else 0f
     LinearProgressIndicator(progress = { displayedProgress }, modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape))
-    KeyValue(if (active) "下一轮采样" else "采样间隔", if (active) "${kotlin.math.ceil(10 * (1 - displayedProgress)).toInt()} 秒" else "10 秒 · 已暂停")
+    KeyValue(if (active) "下一轮采样" else "采样间隔", if (active) "${kotlin.math.ceil(intervalSeconds * (1 - displayedProgress)).toInt()} 秒" else "$intervalSeconds 秒 · 已暂停")
 }
 
 @Composable
 private fun SampleList(records: List<SampleRecord>, modifier: Modifier, onClick: (SampleRecord) -> Unit) {
     LazyPanel(modifier) {
-        if (records.isEmpty()) item { Text("暂无采集记录，首个完整 10 秒窗口结束后生成。", Modifier.padding(vertical = 16.dp)) }
+        if (records.isEmpty()) item { Text("暂无采集记录，完成首轮采样后生成。", Modifier.padding(vertical = 16.dp)) }
         items(records, key = { it.id }) { record ->
             val frame = record.frame
             val interactions = remember { MutableInteractionSource() }
@@ -385,6 +421,7 @@ private fun SampleList(records: List<SampleRecord>, modifier: Modifier, onClick:
                 Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text("${frame.averageRssi} dBm", fontWeight = FontWeight.SemiBold, maxLines = 1)
                     Text(record.status.label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, maxLines = 1)
+                    record.acknowledgement?.quality?.let { Text(if (it.trainingEligible) "可用于训练" else "未进入训练池", style = MaterialTheme.typography.labelMedium) }
                 }
                 Icon(painterResource(R.drawable.ic_chevron_right), null)
             }
@@ -418,6 +455,22 @@ private fun ColumnScope.RecordDetail(record: SampleRecord, debug: Boolean, onUpl
     Text("按信号强度排序 · ${time(frame.windowEndedAt)}", style = MaterialTheme.typography.labelMedium)
     val signals = (if (filter == 2) emptyList() else frame.wifi.map { it to false }) + (if (filter == 1) emptyList() else frame.ble.map { it to true })
     LazyPanel(Modifier.weight(1f)) {
+        item {
+            val quality = record.acknowledgement?.quality
+            Column(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("采集质量", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                if (quality == null) Text("暂无服务端质量结果", style = MaterialTheme.typography.bodySmall)
+                else {
+                    Text("${if (quality.trainingEligible) "可用于训练" else "未进入训练池"} · 质量分 ${"%.1f".format(quality.qualityScore)}")
+                    Text("有效 Wi-Fi ${quality.wifiCount}（新鲜 ${quality.freshWifiCount}） · BLE ${quality.bleCount}", style = MaterialTheme.typography.bodySmall)
+                    quality.reasons.forEach { reason ->
+                        Text(when (reason) { "invalid_window" -> "采样窗口无效"; "no_valid_signals" -> "没有有效信号"; "near_duplicate" -> "与近期样本相似"; else -> reason }, style = MaterialTheme.typography.bodySmall)
+                    }
+                    Text("上传时的服务端结果，后续可能变化", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            HorizontalDivider()
+        }
         if (signals.isEmpty()) item { Text("本轮没有此类信号", Modifier.padding(vertical = 12.dp)) }
         items(signals.sortedByDescending { it.first.rssi }, key = { "${it.second}:${it.first.mac}" }) { (signal, ble) ->
             Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -428,6 +481,10 @@ private fun ColumnScope.RecordDetail(record: SampleRecord, debug: Boolean, onUpl
                     Text("${signal.name ?: if (ble) "BLE" else "Wi-Fi"} · ${if (signal.fresh) "本轮新观测" else "缓存"} ${signal.ageMs / 1000}s · ${time(signal.observedAt)}",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), maxLines = 1, softWrap = false)
+                    if (!ble) record.acknowledgement?.apScores?.find { it.mac.equals(signal.mac, ignoreCase = true) }?.let { score ->
+                        Text("AP 质量 ${"%.1f".format(score.score)} · 新鲜观测 ${score.observationCount} 次", style = MaterialTheme.typography.bodySmall)
+                        Text("平均 RSSI ${score.meanRssi?.let { "%.1f".format(it) } ?: "—"} · 波动 ${score.rssiStdDev?.let { "%.1f".format(it) } ?: "—"} dB", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
                 Text("${signal.rssi}\ndBm", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
             }

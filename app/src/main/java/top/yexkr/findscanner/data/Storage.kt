@@ -35,16 +35,19 @@ interface RecordStore {
 class RoomRecordStore(private val database: ScannerDatabase) : RecordStore {
     private val dao get() = database.dao()
     override suspend fun samples() = withContext(Dispatchers.IO) { dao.samples().map {
-        SampleRecord(it.id, it.server, it.payload, it.createdAt, UploadStatus.valueOf(it.status), it.attempts, it.nextRetryAt, it.error)
+        SampleRecord(it.id, it.server, it.payload, it.createdAt, UploadStatus.valueOf(it.status), it.attempts, it.nextRetryAt, it.error,
+            it.acknowledgement?.let { json -> wireJson.decodeFromString<SampleAck>(json) })
     } }
     override suspend fun insert(record: SampleRecord) = withContext(Dispatchers.IO) {
         dao.insert(SampleEntity().apply {
             id = record.id; server = record.server; payload = record.payload; status = record.status.name
             createdAt = record.createdAt; attempts = record.attempts; nextRetryAt = record.nextRetryAt; error = record.error
+            acknowledgement = record.acknowledgement?.let { wireJson.encodeToString(it) }
         })
     }
     override suspend fun update(record: SampleRecord) = withContext(Dispatchers.IO) {
-        dao.update(record.id, record.status.name, record.attempts, record.nextRetryAt, record.error)
+        dao.update(record.id, record.status.name, record.attempts, record.nextRetryAt, record.error,
+            record.acknowledgement?.let { wireJson.encodeToString(it) })
     }
     override suspend fun inferences() = withContext(Dispatchers.IO) {
         dao.inferences().map { wireJson.decodeFromString<InferenceHistory>(it.payload) }

@@ -7,7 +7,8 @@ import top.yexkr.findscanner.data.*
 class ScannerApplication : Application() {
     val configStore by lazy { ConfigStore(this) }
     val repository by lazy {
-        val database = Room.databaseBuilder(this, ScannerDatabase::class.java, "scanner.db").build()
+        val database = Room.databaseBuilder(this, ScannerDatabase::class.java, "scanner.db")
+            .addMigrations(ScannerDatabase.MIGRATION_1_2).build()
         ScannerRepository(RoomRecordStore(database), ApiGateway(BuildConfig.VERSION_NAME))
     }
 }

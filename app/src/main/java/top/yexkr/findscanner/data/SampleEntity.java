@@ -15,4 +15,5 @@ public class SampleEntity {
     public int attempts;
     public long nextRetryAt;
     public String error;
+    public String acknowledgement;
 }

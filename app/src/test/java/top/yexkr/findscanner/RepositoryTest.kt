@@ -24,7 +24,7 @@ internal class FakeGateway : ScannerGateway {
     var uploadError: Exception? = null
     var onUpload: (SampleRecord) -> Unit = {}
     override suspend fun connect(config: ConnectionConfig): ConnectResponse { connections++; return ConnectResponse(1, true) }
-    override suspend fun upload(record: SampleRecord) { onUpload(record); uploads += record; uploadError?.let { throw it } }
+    override suspend fun upload(record: SampleRecord): SampleAck { onUpload(record); uploads += record; uploadError?.let { throw it }; return SampleAck(record.id, "accepted", emptyList(), SampleQuality(1, 0, 1, 20.0, true, emptyList())) }
     override suspend fun infer(config: ConnectionConfig, frame: SignalFrame): InferenceResponse {
         inferences++; return InferenceResponse(frame.id, 1, "no_model", emptyList())
     }
@@ -66,6 +66,7 @@ class RepositoryTest {
         assertEquals(gateway.uploads[0].payload, gateway.uploads[1].payload)
         assertEquals(normal.server, gateway.uploads[1].server)
         assertEquals(UploadStatus.UPLOADED, repository.samples.value.single().status)
+        assertTrue(repository.samples.value.single().acknowledgement!!.quality.trainingEligible)
         repository.uploadDue(Long.MAX_VALUE, { true }); assertEquals(2, gateway.uploads.size)
     }
     @Test fun rechecksNetworkGateBetweenRecords() = runTest {

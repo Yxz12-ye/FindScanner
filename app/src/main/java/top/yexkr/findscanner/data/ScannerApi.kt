@@ -25,7 +25,7 @@ interface ScannerApi {
 
 interface ScannerGateway {
     suspend fun connect(config: ConnectionConfig): ConnectResponse
-    suspend fun upload(record: SampleRecord)
+    suspend fun upload(record: SampleRecord): SampleAck
     suspend fun infer(config: ConnectionConfig, frame: SignalFrame): InferenceResponse
 }
 
@@ -49,10 +49,11 @@ class ApiGateway(private val version: String) : ScannerGateway {
         require(response.protocolVersion == 1) { "服务器协议不兼容，需要版本 1" }
         return response
     }
-    override suspend fun upload(record: SampleRecord) {
+    override suspend fun upload(record: SampleRecord): SampleAck {
         check(!ConnectionConfig(record.server).isDebug && record.status != UploadStatus.LOCAL_ONLY) { "调试记录禁止上传" }
         val ack = api(record.server).sample(wireJson.parseToJsonElement(record.payload) as JsonObject)
         require(ack.id == record.id && ack.status in listOf("accepted", "duplicate")) { "服务器确认 ID 或状态不匹配" }
+        return ack
     }
     override suspend fun infer(config: ConnectionConfig, frame: SignalFrame): InferenceResponse {
         check(!config.isDebug) { "debug 模式下位置推理不可用" }

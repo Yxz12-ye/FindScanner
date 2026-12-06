@@ -30,11 +30,16 @@ paths:
   /api/v1/samples:
     post:
       operationId: uploadSample
-      summary: Persist an immutable labeled sample idempotently
+      summary: Persist an immutable labeled sample and return per-AP quality scores
       description: >-
         Deduplicate by region and id. Same id and identical content returns duplicate.
         Same id with conflicting content returns HTTP 409. Confirm only after durable commit.
         Empty radio arrays and null GPS, even all unavailable, are valid samples.
+        apScores cover Wi-Fi MACs and are aggregated by locationLabel and MAC across all regions.
+        quality reports valid radio counts, score and training eligibility. Raw records are retained
+        even if invalid or near-duplicate; accepted does not imply inclusion in training.
+        BLE training and inference are disabled by default (FINDSCANNER_BLE_ENABLED=false).
+        Raw BLE is retained; disabled BLE does not contribute to counts, quality or deduplication.
       requestBody:
         required: true
         content:
@@ -66,6 +71,9 @@ paths:
         Never store as a labeled training sample. locationLabel is forbidden in the request.
         No model and no match are HTTP 200 business outcomes with empty candidates.
         Clients permit at most one in-flight inference and do not replay old windows.
+        Wi-Fi similarity and RSSI offset estimation use candidate-point AP quality weights
+        (0.1 + 0.9 * score / 100), aggregated across regions by locationLabel and MAC.
+        BLE remains disabled by default and does not use Wi-Fi AP scores.
       requestBody:
         required: true
         content:
@@ -203,10 +211,42 @@ components:
         reason: {type: string, nullable: true, description: Extensible diagnostic text or platform error; see API.md}
     SampleAck:
       type: object
-      required: [id, status]
+      required: [id, status, apScores, quality]
       properties:
         id: {type: string, format: uuid, description: Must exactly echo the sample ID}
         status: {type: string, enum: [accepted, duplicate]}
+        quality: {$ref: '#/components/schemas/SampleQuality'}
+        apScores:
+          type: array
+          description: Per-Wi-Fi-AP scores aggregated by locationLabel and MAC, independent of region
+          items: {$ref: '#/components/schemas/ApScore'}
+    SampleQuality:
+      type: object
+      required: [wifiCount, bleCount, freshWifiCount, qualityScore, trainingEligible, reasons]
+      description: >-
+        Saved quality assessment, recalculated on startup when the quality policy changes;
+        see API.md for configuration and exact filtering rules. BLE is disabled by default.
+        Default signal age limit is 30000ms and maximum window duration is 60000ms.
+        Eligible pool excludes invalid samples and near-duplicates. Training selects at most
+        300 samples per region and point, ordered by quality then recency.
+      properties:
+        wifiCount: {type: integer, minimum: 0}
+        bleCount: {type: integer, minimum: 0}
+        freshWifiCount: {type: integer, minimum: 0}
+        qualityScore: {type: number, minimum: 0, maximum: 100}
+        trainingEligible: {type: boolean}
+        reasons:
+          type: array
+          items: {type: string, enum: [invalid_window, no_valid_signals, near_duplicate]}
+    ApScore:
+      type: object
+      required: [mac, score, observationCount, meanRssi, rssiStdDev]
+      properties:
+        mac: {type: string, description: Wi-Fi BSSID}
+        score: {type: number, format: double, minimum: 0, maximum: 100}
+        observationCount: {type: integer, minimum: 0, description: Number of fresh qualifying observations}
+        meanRssi: {type: number, format: double, nullable: true}
+        rssiStdDev: {type: number, format: double, nullable: true}
     Candidate:
       type: object
       required: [locationLabel, probability]

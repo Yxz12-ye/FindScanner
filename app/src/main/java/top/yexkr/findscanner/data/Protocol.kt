@@ -53,7 +53,11 @@ fun normalizeServer(value: String): String {
 }
 @Serializable data class ConnectRequest(val region: String, val deviceId: String, val clientVersion: String, val protocolVersion: Int = 1)
 @Serializable data class ConnectResponse(val protocolVersion: Int, val inferenceReady: Boolean)
-@Serializable data class SampleAck(val id: String, val status: String)
+@Serializable data class SampleQuality(val wifiCount: Int, val bleCount: Int, val freshWifiCount: Int,
+    val qualityScore: Double, val trainingEligible: Boolean, val reasons: List<String>)
+@Serializable data class ApScore(val mac: String, val score: Double, val observationCount: Int,
+    val meanRssi: Double?, val rssiStdDev: Double?)
+@Serializable data class SampleAck(val id: String, val status: String, val apScores: List<ApScore>, val quality: SampleQuality)
 @Serializable data class Candidate(val locationLabel: String, val probability: Double)
 @Serializable data class InferenceResponse(val id: String, val inferredAt: Long, val status: String, val candidates: List<Candidate>) {
     fun validate(expectedId: String): InferenceResponse {
@@ -73,7 +77,8 @@ enum class UploadStatus(val label: String) {
 }
 data class SampleRecord(
     val id: String, val server: String, val payload: String, val createdAt: Long,
-    val status: UploadStatus, val attempts: Int = 0, val nextRetryAt: Long = 0, val error: String? = null
+    val status: UploadStatus, val attempts: Int = 0, val nextRetryAt: Long = 0, val error: String? = null,
+    val acknowledgement: SampleAck? = null
 ) {
     val frame: SignalFrame by lazy { wireJson.decodeFromString(payload) }
     val locationLabel: String by lazy { wireJson.parseToJsonElement(payload).jsonObject.getValue("locationLabel").jsonPrimitive.content }
